@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["pccard-msc"]
+members = ["pccard-msc", "firmware"]
+# `cargo test` at the root builds and tests the host-testable core only.
+# The firmware is built with `cargo firmware` (see .cargo/config.toml).
+default-members = ["pccard-msc"]
 
 [workspace.package]
 edition = "2021"
