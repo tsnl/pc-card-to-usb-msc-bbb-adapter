@@ -67,10 +67,16 @@ fn main() -> ! {
         .build();
 
     let mut slot = Slot::new(socket);
+    // Until the host has configured the device it may draw 100 mA, less than
+    // some cards need, so the socket stays off until then.
+    let mut configured = false;
     let mut last_transfer = None;
     loop {
         device.poll(&mut [&mut quirks, &mut storage]);
-        slot.poll();
+        configured |= device.state() == UsbDeviceState::Configured;
+        if configured {
+            slot.poll();
+        }
         storage.service(&mut slot);
 
         // Steady while a card is ready, flickering while it is in use.
