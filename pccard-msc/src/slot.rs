@@ -49,14 +49,21 @@ enum State {
         port: Port,
         write_protected: bool,
     },
-    Ready {
-        drive: Drive,
-        write_protected: bool,
-    },
+    Ready(Disk),
     /// Powered down after a failed start; waits for the card to be pulled.
     Unusable,
     /// Powered down on request; waits for the card to be pulled or reloaded.
     Ejected,
+}
+
+/// A started drive, and what was learned about the card on the way.
+#[derive(Clone, Copy)]
+struct Disk {
+    drive: Drive,
+    write_protected: bool,
+    /// The drive has a write cache that it would not turn off, so every
+    /// write is followed by a flush.
+    flush_writes: bool,
 }
 
 /// A PC Card socket and whatever is in it, presented as a removable disk.
@@ -81,7 +88,7 @@ impl<S: Socket> Slot<S> {
     }
 
     pub fn is_ready(&self) -> bool {
-        matches!(self.state, State::Ready { .. })
+        matches!(self.state, State::Ready(_))
     }
 
     /// Advances the insertion and start-up sequence. Call continuously.
@@ -166,12 +173,13 @@ impl<S: Socket> Slot<S> {
         match Drive::identify(&mut self.socket, port) {
             Ok(drive) => {
                 // Not every device that advertises a write cache lets it be
-                // turned off; flushes on stop and eject cover those.
-                let _ = drive.disable_write_cache(&mut self.socket);
-                self.state = State::Ready {
+                // turned off.
+                let flush_writes = drive.disable_write_cache(&mut self.socket).is_err();
+                self.state = State::Ready(Disk {
                     drive,
                     write_protected,
-                };
+                    flush_writes,
+                });
                 self.changed = true;
             }
             Err(_) => self.power_down(State::Unusable),
@@ -183,16 +191,31 @@ impl<S: Socket> Slot<S> {
         self.state = next;
     }
 
-    fn drive(&self, lba: u32) -> Result<(Drive, bool), BlockError> {
+    fn disk(&self, lba: u32) -> Result<Disk, BlockError> {
         match self.state {
-            State::Ready {
-                drive,
-                write_protected,
-            } => Ok((drive, write_protected)),
+            State::Ready(disk) => Ok(disk),
             _ => Err(BlockError {
                 kind: ErrorKind::NoMedium,
                 lba,
             }),
+        }
+    }
+
+    /// Turns a transfer that seemed to complete into an error if the card
+    /// has left.
+    ///
+    /// On a floating bus, a missing card can read as one that is idle and has
+    /// data on offer. The card-detect pins are the shortest in the connector
+    /// and open first, so a card that is still detected now was connected
+    /// throughout.
+    fn confirm(&mut self, lba: u32) -> Result<(), BlockError> {
+        if self.socket.card_detected() {
+            Ok(())
+        } else {
+            Err(BlockError {
+                kind: ErrorKind::NoMedium,
+                lba,
+            })
         }
     }
 
@@ -231,12 +254,9 @@ impl<S: Socket> BlockDevice for Slot<S> {
             | State::WaitReady { .. }
             | State::WaitDrive { .. } => Medium::Loading,
             State::Unusable => Medium::Incompatible,
-            State::Ready {
-                drive,
-                write_protected,
-            } => Medium::Ready {
-                blocks: drive.sectors(),
-                write_protected,
+            State::Ready(disk) => Medium::Ready {
+                blocks: disk.drive.sectors(),
+                write_protected: disk.write_protected,
             },
         }
     }
@@ -246,43 +266,52 @@ impl<S: Socket> BlockDevice for Slot<S> {
     }
 
     fn read(&mut self, lba: u32, buf: &mut [u8]) -> Result<(), BlockError> {
-        let (drive, _) = self.drive(lba)?;
+        let Disk { drive, .. } = self.disk(lba)?;
         let mut lba = lba;
         for chunk in buf.chunks_mut(MAX_SECTORS as usize * SECTOR_SIZE) {
             drive
                 .read(&mut self.socket, lba, chunk)
                 .map_err(|Fault { error, sector }| self.fail(error, lba + sector, false))?;
+            self.confirm(lba)?;
             lba += (chunk.len() / SECTOR_SIZE) as u32;
         }
         Ok(())
     }
 
     fn write(&mut self, lba: u32, buf: &[u8]) -> Result<(), BlockError> {
-        let (drive, write_protected) = self.drive(lba)?;
-        if write_protected {
+        let disk = self.disk(lba)?;
+        if disk.write_protected {
             return Err(BlockError {
                 kind: ErrorKind::WriteProtected,
                 lba,
             });
         }
+        let first = lba;
         let mut lba = lba;
         for chunk in buf.chunks(MAX_SECTORS as usize * SECTOR_SIZE) {
-            drive
+            disk.drive
                 .write(&mut self.socket, lba, chunk)
                 .map_err(|Fault { error, sector }| self.fail(error, lba + sector, true))?;
+            self.confirm(lba)?;
             lba += (chunk.len() / SECTOR_SIZE) as u32;
+        }
+        if disk.flush_writes {
+            disk.drive
+                .flush(&mut self.socket)
+                .map_err(|error| self.fail(error, first, true))?;
         }
         Ok(())
     }
 
     fn verify(&mut self, lba: u32, blocks: u32) -> Result<(), BlockError> {
-        let (drive, _) = self.drive(lba)?;
+        let Disk { drive, .. } = self.disk(lba)?;
         let (mut lba, mut left) = (lba, blocks);
         while left > 0 {
             let count = left.min(MAX_SECTORS);
             drive
                 .verify(&mut self.socket, lba, count)
                 .map_err(|error| self.fail(error, lba, false))?;
+            self.confirm(lba)?;
             lba += count;
             left -= count;
         }
@@ -290,23 +319,23 @@ impl<S: Socket> BlockDevice for Slot<S> {
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
-        let (drive, _) = self.drive(0)?;
+        let Disk { drive, .. } = self.disk(0)?;
         match drive.flush(&mut self.socket) {
             // Devices without a cache may not know the command at all.
-            Ok(()) | Err(AtaError::Device { .. }) => Ok(()),
+            Ok(()) | Err(AtaError::Device { .. }) => self.confirm(0),
             Err(error) => Err(self.fail(error, 0, true)),
         }
     }
 
     fn stop(&mut self) {
-        if let State::Ready { drive, .. } = self.state {
+        if let State::Ready(Disk { drive, .. }) = self.state {
             let _ = drive.flush(&mut self.socket);
             let _ = drive.standby(&mut self.socket);
         }
     }
 
     fn eject(&mut self) {
-        if matches!(self.state, State::Ready { .. }) {
+        if matches!(self.state, State::Ready(_)) {
             self.stop();
             self.power_down(State::Ejected);
         }

@@ -85,6 +85,9 @@ class Card:
         self.buffer = None           # sector in flight
         self.position = 0
         self.transfer = None         # ("identify",) | ("read", lba, left) | ("write", lba, left)
+        # For one bus cycle after a command or a block of data the status
+        # registers still show the old state: the device has 400 ns to raise BSY.
+        self.stale_status = None
 
     # -- attribute memory
     def attr_read(self, addr):
@@ -121,7 +124,10 @@ class Card:
             return 0xFF
         if reg == 0:
             raise Violation("8-bit read of the ATA data register")
+        stale, self.stale_status = self.stale_status, None
         if reg in (7, 8):
+            if stale is not None:
+                return stale
             if self.busy:
                 self.busy -= reg == 7
                 return BSY
@@ -134,6 +140,7 @@ class Card:
         reg = self.decode(addr)
         if reg is None:
             return
+        self.stale_status = None
         if reg == 8:
             self.control = value
             return
@@ -148,6 +155,7 @@ class Card:
 
     def execute(self, command):
         self.commands.append(command)
+        self.stale_status = self.status
         self.error = 0
         self.busy = 2
         count = self.regs[2] or 256
@@ -201,6 +209,7 @@ class Card:
         word = self.buffer[self.position] | self.buffer[self.position + 1] << 8
         self.position += 2
         if self.position == SECTOR:
+            self.stale_status = self.status
             self.busy = 2
             if self.transfer[0] == "read" and self.transfer[2] > 1:
                 _, lba, left = self.transfer
@@ -220,6 +229,7 @@ class Card:
         if self.position == SECTOR:
             _, lba, left = self.transfer
             self.disk[lba * SECTOR:(lba + 1) * SECTOR] = self.buffer
+            self.stale_status = self.status
             self.busy = 2
             if left > 1:
                 self.buffer, self.position = bytearray(SECTOR), 0
@@ -320,6 +330,14 @@ class Chip:
             self.pc = self.uc.reg_read(UC_ARM_REG_PC)
             self.time_ms += 1
             self.uc.mem_write(self.millis_addr, struct.pack("<I", self.time_ms & 0xFFFF_FFFF))
+
+    def step(self, instructions):
+        """Advances the firmware by a number of instructions, within the current millisecond."""
+        if instructions:
+            self.uc.emu_start(self.pc | 1, 0xFFFF_FFFE, count=instructions)
+            if self.failure:
+                raise self.failure
+            self.pc = self.uc.reg_read(UC_ARM_REG_PC)
 
     def run_until(self, condition, limit_ms, what):
         for _ in range(limit_ms):

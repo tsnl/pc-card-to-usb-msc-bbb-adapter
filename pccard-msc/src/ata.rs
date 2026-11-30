@@ -55,6 +55,11 @@ const DEVICE_LBA: u8 = 0xE0;
 
 /// Device control: nIEN. The adapter polls, so the card's interrupt stays off.
 const CONTROL_NIEN: u8 = 0x02;
+/// Device control: software reset, for as long as the bit is set.
+const CONTROL_SRST: u8 = 0x04;
+/// How long SRST is held, and how long the device is then left alone before
+/// its status is read (the standard asks for 5 µs and 2 ms).
+const SOFT_RESET_MS: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtaError {
@@ -138,12 +143,11 @@ impl Port {
         regs: Registers,
         command: u8,
     ) -> Result<(), AtaError> {
-        loop {
-            let status = s.io_read(self.command + REG_STATUS);
-            if status & (STATUS_BSY | STATUS_DRQ) == 0 {
-                break;
-            }
-            check_abort(s, start)?;
+        if self.idle(s, start)? & STATUS_DRQ != 0 {
+            // The previous command ended with data still on offer. Drives
+            // from the early days of ATA do that when a read fails, and only
+            // a reset makes them take a new command.
+            self.soft_reset(s, start)?;
         }
         s.io_write(self.command + REG_DEVICE, regs.device);
         s.io_write(self.command + REG_FEATURES, regs.features);
@@ -157,9 +161,31 @@ impl Port {
     }
 
     /// The device may take 400 ns to raise BSY after a command or a sector of
-    /// data; one bus cycle to the control block covers that.
+    /// data, and until then its status is that of the step before. One bus
+    /// cycle to the control block covers that.
     fn settle<S: Socket>(self, s: &mut S) {
         let _ = s.io_read(self.control);
+    }
+
+    /// Waits for BSY to clear and returns the status.
+    fn idle<S: Socket>(self, s: &mut S, start: u32) -> Result<u8, AtaError> {
+        loop {
+            let status = s.io_read(self.command + REG_STATUS);
+            if status & STATUS_BSY == 0 {
+                return Ok(status);
+            }
+            check_abort(s, start)?;
+        }
+    }
+
+    /// Resets the device's command state. The card's configuration and the
+    /// drive's addressing are not affected.
+    fn soft_reset<S: Socket>(self, s: &mut S, start: u32) -> Result<(), AtaError> {
+        s.io_write(self.control, CONTROL_SRST | CONTROL_NIEN);
+        pause(s, SOFT_RESET_MS);
+        s.io_write(self.control, CONTROL_NIEN);
+        pause(s, SOFT_RESET_MS);
+        self.idle(s, start).map(drop)
     }
 
     fn wait<S: Socket>(self, s: &mut S, start: u32, until: Until) -> Result<(), AtaError> {
@@ -187,6 +213,13 @@ impl Port {
     }
 }
 
+/// Blocks for at least `ms` milliseconds.
+fn pause<S: Socket>(s: &mut S, ms: u32) {
+    let start = s.now_ms();
+    // One tick more than asked: the first may be about to end.
+    while s.now_ms().wrapping_sub(start) <= ms {}
+}
+
 fn check_abort<S: Socket>(s: &mut S, start: u32) -> Result<(), AtaError> {
     if !s.card_detected() {
         return Err(AtaError::Removed);
@@ -209,6 +242,7 @@ impl Drive {
         port.wait(s, start, Until::DataRequest)?;
         let mut data = [0; SECTOR_SIZE];
         s.io_read_data(port.command + REG_DATA, &mut data);
+        port.settle(s);
         Drive::from_identify_data(port, &data)
     }
 
@@ -268,6 +302,7 @@ impl Drive {
                     sector: i as u32,
                 })?;
             s.io_read_data(self.port.command + REG_DATA, sector);
+            self.port.settle(s);
         }
         Ok(())
     }
@@ -316,6 +351,7 @@ impl Drive {
 
     /// Turns the write cache off if the device has one, so that a completed
     /// write is on the medium and the card can be pulled without a flush.
+    /// An error means the cache is still on.
     pub fn disable_write_cache<S: Socket>(&self, s: &mut S) -> Result<(), AtaError> {
         if !self.has_write_cache {
             return Ok(());

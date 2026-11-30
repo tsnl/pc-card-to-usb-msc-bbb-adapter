@@ -145,6 +145,16 @@ fn disks_without_a_usable_configuration_are_rejected() {
         &[0x70, 0x11, 0x07, 0x76, 0x13, 0x01],
     );
     assert_eq!(parse_bytes(&cis), Err(CisError::Unusable));
+
+    // A command block at an odd address: its data register could not be
+    // accessed 16 bits wide.
+    let cis = patched(
+        CIS_PRIMARY_SECONDARY,
+        &[0xF0, 0x01, 0x07],
+        &[0xF1, 0x01, 0x07],
+    );
+    let cis = patched(&cis, &[0x70, 0x01, 0x07], &[0x71, 0x01, 0x07]);
+    assert_eq!(parse_bytes(&cis), Err(CisError::Unusable));
 }
 
 #[test]

@@ -74,23 +74,28 @@ const SPIN_LIMIT: u32 = 100_000;
 
 const REQUEST_MASS_STORAGE_RESET: u8 = 0xFF;
 
-/// A pseudo-class that watches control requests and patches up the endpoint
-/// state afterwards. List it *before* the mass storage class in
+/// Every endpoint but the control endpoint, as a bit mask by number.
+const BULK_ENDPOINTS: u8 = (1 << Otg::ENDPOINT_COUNT) - 2;
+
+/// A pseudo-class that watches control requests and bus resets and patches up
+/// the endpoint state afterwards. List it *before* the mass storage class in
 /// `UsbDevice::poll`, so that it sees every request.
 ///
-/// 1. **Data toggle after Clear Feature(ENDPOINT_HALT).** The host restarts
-///    the pipe at DATA0, and so must the device, or the next packet in either
-///    direction is taken for a retransmission and dropped. The driver clears
-///    the stall bit only.
+/// 1. **Data toggles.** After Clear Feature(ENDPOINT_HALT) on a pipe, and
+///    after Set Configuration or Set Interface on all of them, the host
+///    starts over at DATA0. So must the device, or the next packet in either
+///    direction is taken for a retransmission and dropped. The driver resets
+///    the toggles on a bus reset only.
 ///
-/// 2. **Stale IN packet after Bulk-Only Mass Storage Reset.** A packet queued
-///    for a command the host has abandoned would otherwise be delivered as
-///    the first data of the next command. The driver has no call to take a
-///    packet back.
+/// 2. **Stale IN packets.** A packet queued for a command the host has
+///    abandoned — with a Bulk-Only Mass Storage Reset, or by resetting the
+///    bus and selecting the configuration again — would be delivered as the
+///    first data of the next command, or keep the endpoint busy for good.
+///    The driver has no call to take a packet back.
 #[derive(Default)]
 pub struct Quirks {
-    /// Endpoints named in Clear Feature requests since the last `poll`, as
-    /// bit masks by endpoint number.
+    /// Endpoints whose toggle is to be reset at the next `poll`, as bit
+    /// masks by endpoint number.
     restart_in: u8,
     restart_out: u8,
     flush_in: bool,
@@ -105,14 +110,18 @@ impl<B: UsbBus> UsbClass<B> for Quirks {
             (RequestType::Standard, Recipient::Endpoint, Request::CLEAR_FEATURE)
                 if request.value == Request::FEATURE_ENDPOINT_HALT =>
             {
-                let endpoint = request.index & 0x0F;
-                if (1..Otg::ENDPOINT_COUNT as u16).contains(&endpoint) {
-                    if request.index & 0x80 != 0 {
-                        self.restart_in |= 1 << endpoint;
-                    } else {
-                        self.restart_out |= 1 << endpoint;
-                    }
+                let endpoint = 1 << (request.index & 0x0F);
+                if request.index & 0x80 != 0 {
+                    self.restart_in |= endpoint as u8 & BULK_ENDPOINTS;
+                } else {
+                    self.restart_out |= endpoint as u8 & BULK_ENDPOINTS;
                 }
+            }
+            (RequestType::Standard, Recipient::Device, Request::SET_CONFIGURATION)
+            | (RequestType::Standard, Recipient::Interface, Request::SET_INTERFACE) => {
+                self.restart_in = BULK_ENDPOINTS;
+                self.restart_out = BULK_ENDPOINTS;
+                self.flush_in = true;
             }
             (RequestType::Class, Recipient::Interface, REQUEST_MASS_STORAGE_RESET) => {
                 self.flush_in = true
@@ -145,7 +154,10 @@ impl<B: UsbBus> UsbClass<B> for Quirks {
     }
 
     fn reset(&mut self) {
-        // A bus reset re-initialises the endpoints and FIFOs anyway.
+        // After a bus reset the driver sets every endpoint up again, toggles
+        // included. A packet the mass storage class queued while the reset
+        // was still in progress is withdrawn when the host selects the
+        // configuration, which it has to do before it can use the endpoints.
         *self = Quirks::default();
     }
 }

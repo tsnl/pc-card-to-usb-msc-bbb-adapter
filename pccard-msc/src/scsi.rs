@@ -41,7 +41,8 @@ const INQUIRY_LEN: usize = 36;
 const SENSE_LEN: usize = 18;
 
 /// Mode page 08h (caching), reporting that there is no write cache to
-/// flush: the slot disables the card's cache, or flushes where it cannot.
+/// flush: the slot turns the card's cache off, or flushes after every write
+/// where it cannot.
 const CACHING_PAGE: [u8; 20] = [
     0x08, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];

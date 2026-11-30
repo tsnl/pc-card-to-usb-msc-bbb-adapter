@@ -68,7 +68,9 @@ fn main() -> ! {
 
     let mut slot = Slot::new(socket);
     // Until the host has configured the device it may draw 100 mA, less than
-    // some cards need, so the socket stays off until then.
+    // some cards need, so the socket stays off until then. From then on the
+    // card stays powered, also across later bus resets: cycling it would turn
+    // every USB error recovery into a change of medium.
     let mut configured = false;
     let mut last_transfer = None;
     loop {

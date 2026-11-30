@@ -504,3 +504,81 @@ fn write_cache_is_switched_off_where_there_is_one() {
     let mut slot = ready_slot(SimCard::flash(64));
     assert!(slot.socket().card().features_set.is_empty());
 }
+
+#[test]
+fn drive_that_keeps_drq_after_a_failed_read_is_reset_not_power_cycled() {
+    let mut slot = ready_slot(SimCard::flash(4096).with(|c| {
+        c.bad_sectors = vec![37];
+        c.drq_after_error = true;
+    }));
+    slot.socket().signals.clear();
+    let mut buf = vec![0; 16 * SECTOR];
+    assert_eq!(
+        slot.read(32, &mut buf),
+        Err(BlockError {
+            kind: ErrorKind::Medium,
+            lba: 37
+        })
+    );
+
+    // The next command gets through at once, after one soft reset.
+    let before = slot.socket().time_ms();
+    slot.read(38, &mut buf).unwrap();
+    assert_eq!(buf, expected(38, 16));
+    assert!(slot.socket().time_ms() - before < 100);
+    assert_eq!(slot.socket().card().soft_resets, 1);
+    assert!(
+        slot.socket().signals.is_empty(),
+        "the socket was power-cycled"
+    );
+    assert_eq!(slot.socket().card().config_index(), 1);
+
+    // Drives that clear DRQ themselves are never reset.
+    let mut slot = ready_slot(SimCard::flash(4096).with(|c| c.bad_sectors = vec![37]));
+    assert!(slot.read(32, &mut buf).is_err());
+    slot.read(38, &mut buf).unwrap();
+    slot.write(38, &buf).unwrap();
+    assert_eq!(slot.socket().card().soft_resets, 0);
+}
+
+#[test]
+fn write_cache_that_cannot_be_switched_off_is_flushed_after_every_write() {
+    let mut slot = ready_slot(SimCard::flash(4096).with(|c| {
+        c.write_cache = true;
+        c.write_cache_locked = true;
+    }));
+    slot.write(10, &fresh_data(600, 1)).unwrap();
+    let commands = &slot.socket().card().commands;
+    assert_eq!(
+        commands[commands.len() - 4..],
+        [WRITE_SECTORS, WRITE_SECTORS, WRITE_SECTORS, FLUSH_CACHE]
+    );
+    slot.write(700, &fresh_data(1, 2)).unwrap();
+    assert_eq!(count(slot.socket().card(), FLUSH_CACHE), 2);
+
+    // Where the cache could be switched off, writes are not slowed down.
+    let mut slot = ready_slot(SimCard::flash(64).with(|c| c.write_cache = true));
+    slot.write(10, &fresh_data(2, 1)).unwrap();
+    assert_eq!(count(slot.socket().card(), FLUSH_CACHE), 0);
+}
+
+#[test]
+fn empty_socket_that_reads_like_a_ready_drive_is_not_mistaken_for_one() {
+    // The card is gone but the slot has not polled yet, and the undriven bus
+    // happens to read 58h: not busy, ready, data on offer.
+    let mut slot = ready_slot(SimCard::flash(64));
+    slot.socket().floating = 0x58;
+    slot.socket().card = None;
+
+    let gone = |lba| {
+        Err(BlockError {
+            kind: ErrorKind::NoMedium,
+            lba,
+        })
+    };
+    let mut buf = [0; SECTOR];
+    assert_eq!(slot.read(3, &mut buf), gone(3));
+    assert_eq!(slot.write(3, &buf), gone(3));
+    assert_eq!(slot.verify(3, 1), gone(3));
+    assert_eq!(slot.flush(), gone(0));
+}

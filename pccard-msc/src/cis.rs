@@ -181,7 +181,7 @@ fn parse_cftable_entry(mut data: &[u8]) -> Option<(u8, TaskFile)> {
                 // The PC-compatible layout: command block, then control block.
                 let (command, command_len) = range()?;
                 let (control, _) = range()?;
-                if command_len < 8 || command.saturating_add(8) > ADDRESS_SPACE as u32 {
+                if command_len < 8 || !usable_base(command, 8) {
                     return None;
                 }
                 TaskFile {
@@ -199,7 +199,7 @@ fn parse_cftable_entry(mut data: &[u8]) -> Option<(u8, TaskFile)> {
 /// Sixteen registers in one block: command block at +0, alternate status /
 /// device control at +14. Preferred, as the card decodes four address lines only.
 fn contiguous(base: u32, len: u32) -> Option<TaskFile> {
-    if len < 16 || base.saturating_add(16) > ADDRESS_SPACE as u32 {
+    if len < 16 || !usable_base(base, 16) {
         return None;
     }
     Some(TaskFile {
@@ -207,6 +207,12 @@ fn contiguous(base: u32, len: u32) -> Option<TaskFile> {
         control: base as u16 + 0x0E,
         rank: 2,
     })
+}
+
+/// Can `len` registers at `base` be reached? The base must be even as well:
+/// the data register is accessed 16 bits wide.
+fn usable_base(base: u32, len: u32) -> bool {
+    base.is_multiple_of(2) && base.saturating_add(len) <= ADDRESS_SPACE as u32
 }
 
 /// A power description: a parameter-selection byte, then for each selected

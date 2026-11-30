@@ -4,12 +4,14 @@
 //! The class is polled: call [`MassStorage::service`] from the main loop after
 //! every `UsbDevice::poll`.
 //!
-//! Where the Bulk-Only specification lets a device choose between stalling a
-//! pipe and something gentler, this implementation never stalls: a data-in
-//! phase that comes up short is ended with a short or zero-length packet, and
-//! unwanted data-out is read and dropped. Both pipes are stalled in the one
-//! case that demands it — an invalid CBW — and then stay stalled until the
-//! host performs reset recovery.
+//! The class stalls as little as it can. Data-out it has no use for is read
+//! and dropped, which the Bulk-Only specification permits. A data-in phase
+//! that comes up short is ended with a short or zero-length packet only,
+//! where the specification wants the pipe stalled as well; hosts accept that,
+//! and it spares them a Clear Feature round trip that not every controller
+//! driver handles correctly. Both pipes are stalled in the one case that
+//! leaves no choice — an invalid CBW — and then stay stalled until the host
+//! performs reset recovery.
 
 use usb_device::class_prelude::*;
 use usb_device::control::{Recipient, Request, RequestType};
@@ -400,6 +402,16 @@ impl<B: UsbBus> UsbClass<B> for MassStorage<'_, B> {
                     }
                     _ => xfer.reject(),
                 };
+            }
+            // Selecting a configuration returns every endpoint to its initial
+            // state: not halted and, which is the controller's part, at
+            // DATA0. The transport starts over with them.
+            (RequestType::Standard, Recipient::Device)
+                if request.request == Request::SET_CONFIGURATION =>
+            {
+                self.ep_in.unstall();
+                self.ep_out.unstall();
+                self.phase = Phase::Command;
             }
             // While wedged, the halt on both pipes has to outlive Clear
             // Feature. Answering the request here keeps the device stack

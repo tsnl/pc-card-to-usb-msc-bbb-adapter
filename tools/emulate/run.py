@@ -199,6 +199,49 @@ def test_reset_recovery(host, otg, card):
     check(host.test_unit_ready() == PASSED, "after reset in mid-write")
     check(host.dropped_in == 0, "packets were lost to a data toggle mismatch")
 
+    step("configuration selected again in mid-transfer: transport restarts, toggles back at DATA0")
+    toggles_seen = set()
+    for round in range(2):
+        # One command more in the second round, to meet the other toggle state.
+        for _ in range(1 + round):
+            check(host.test_unit_ready() == PASSED, "before re-selecting the configuration")
+        host.send_cbw(Host.rw10(0x28, 100, 64), 64 * 512)
+        host.receive(64 * 5)
+        host.chip.run_ms(2)
+        toggles_seen.add((otg.ep_in[host.bulk_in].toggle, otg.ep_out[host.bulk_out].toggle))
+        host.set_configuration(1)
+        check(not otg.ep_in[host.bulk_in].fifo, "transmit FIFO still holds the abandoned packet")
+        for _ in range(2):
+            check(host.test_unit_ready() == PASSED, "after re-selecting the configuration")
+        data, status, _ = host.read10(200, 3)
+        check(status == PASSED and data == expected(200, 3), "read after re-selecting the configuration")
+        check(host.dropped_in == 0, "packets were lost to a data toggle mismatch")
+    check(len({t[0] for t in toggles_seen}) == 2 and len({t[1] for t in toggles_seen}) == 2,
+          f"the scenario did not exercise both toggle states: {toggles_seen}")
+
+    step("bus reset in mid-transfer, at every point of the main loop: the device enumerates again and carries on")
+    # What the firmware has to clean up depends on where it is when the reset
+    # arrives: before it has seen that the host took the last packet, or after
+    # it has queued the next. Sweep the reset across the loop to meet both.
+    endpoint = otg.ep_in[host.bulk_in]
+    queued_during_reset = 0
+    for phase in range(0, 1500, 37):
+        host.send_cbw(Host.rw10(0x28, 100, 64), 64 * 512)
+        host.receive(64 * 3)
+        host.chip.run_until(lambda: endpoint.enabled and len(endpoint.fifo) >= 64, 20, "the next packet")
+        host.chip.step(phase)
+        otg.in_(host.bulk_in)               # the host's last IN before it resets the port
+        otg.bus_reset_begin()
+        host.chip.run_ms(10)
+        queued_during_reset += endpoint.enabled
+        host.enumerate()
+        check(not endpoint.enabled, "IN endpoint left enabled with nothing to send")
+        check(host.test_unit_ready() == PASSED, f"after a bus reset at loop phase {phase}")
+        data, status, _ = host.read10(2000, 2)
+        check(status == PASSED and data == expected(2000, 2), "read after the bus reset")
+        check(host.dropped_in == 0, "packets were lost to a data toggle mismatch")
+    check(queued_during_reset, "the sweep never caught the firmware queueing a packet during a reset")
+
 
 def test_removal(chip, host, card):
     step("card pulled: socket powered down and floated at once, host told there is no medium")

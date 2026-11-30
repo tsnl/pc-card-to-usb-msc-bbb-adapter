@@ -461,6 +461,30 @@ fn bus_reset_ends_the_wedge_and_any_transfer() {
 }
 
 #[test]
+fn selecting_the_configuration_again_restarts_the_transport() {
+    let mut rig = ready_rig();
+
+    // Out of the wedged state.
+    rig.host.send(BULK, b"not a command block wrapper").unwrap();
+    assert_wedged(&mut rig);
+    rig.control_out(0x00, 9, 1, 0).unwrap();
+    assert!(!rig.host.is_stalled(BULK, UsbDirection::In));
+    assert!(!rig.host.is_stalled(BULK, UsbDirection::Out));
+    assert_eq!(rig.test_unit_ready(), PASSED);
+
+    // Out of the middle of a data phase. As with a Mass Storage Reset, the
+    // packet already queued is the controller glue's to withdraw.
+    rig.send_cbw(&rw10(0x28, 0, 64), Data::In(64 * 512), 0);
+    rig.bulk_in(1024).unwrap();
+    rig.control_out(0x00, 9, 1, 0).unwrap();
+    let _stale = rig.host.receive(BULK);
+    assert_eq!(rig.test_unit_ready(), PASSED);
+    let (data, csw) = rig.read10(9, 2);
+    assert_eq!(csw.status, PASSED);
+    assert!(data == expected(9, 2));
+}
+
+#[test]
 fn mass_storage_reset_abandons_the_command_in_progress() {
     let mut rig = ready_rig();
 

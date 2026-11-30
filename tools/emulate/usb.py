@@ -103,11 +103,16 @@ class Otg:
     def address(self):
         return self.regs.get(0x800, 0) >> 4 & 0x7F
 
-    def bus_reset(self):
+    def bus_reset_begin(self):
+        """The host starts driving reset on the bus."""
         for ep in self.ep_in + self.ep_out:
             ep.nak = True
             ep.stall = False
-        self.sticky |= GINT_USBRST | GINT_ENUMDNE
+        self.sticky |= GINT_USBRST
+
+    def bus_reset_end(self):
+        """Reset is over and the speed is settled."""
+        self.sticky |= GINT_ENUMDNE
 
     def setup(self, packet):
         assert len(packet) == 8
@@ -232,7 +237,8 @@ class Otg:
                 number = value >> 6 & 0x1F
                 for index, ep in enumerate(self.ep_in):
                     if number in (index, 0x10):
-                        if ep.enabled and index:
+                        # Flushing all FIFOs is how the driver starts over after a bus reset.
+                        if ep.enabled and index and number != 0x10:
                             raise Violation(f"FIFO of IN endpoint {index} flushed while it is enabled")
                         ep.fifo.clear()
             return
@@ -341,7 +347,11 @@ class Host:
         self.chip.run_ms(1)
 
     def reset(self):
-        self.otg.bus_reset()
+        """A bus reset as on the wire: it lasts a while, and the firmware
+        keeps running meanwhile."""
+        self.otg.bus_reset_begin()
+        self.chip.run_ms(10)
+        self.otg.bus_reset_end()
         self.toggle_in.clear()
         self.toggle_out.clear()
         self.chip.run_ms(2)
@@ -361,7 +371,7 @@ class Host:
             raw = self.control_in(0x80, 6, 0x0300 | index, 0x0409, 255)
             strings[name] = raw[2:raw[0]].decode("utf-16-le")
         self.configured_at = self.chip.time_ms
-        self.control_out(0x00, 9, config[5], 0)
+        self.set_configuration(config[5])
         # Find the bulk endpoints of the mass storage interface.
         position = 0
         while position < len(config):
@@ -374,6 +384,11 @@ class Host:
                     self.bulk_out = address
             position += length
         return device, config, strings
+
+    def set_configuration(self, value):
+        self.control_out(0x00, 9, value, 0)
+        self.toggle_in.clear()
+        self.toggle_out.clear()
 
     def clear_halt(self, endpoint_address):
         self.control_out(0x02, 1, 0, endpoint_address)

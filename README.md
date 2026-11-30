@@ -13,11 +13,12 @@ What has been done instead:
 
 | Check | What it covers |
 |---|---|
-| `cargo test` — 56 tests on the build machine | All protocol logic, driven end to end: a packet-level USB host talks through `usb-device` and the mass storage class to a register-level model of an ATA PC Card. |
-| `tools/emulate/run.py` — the firmware image on an emulated Cortex-M3 | Start-up and the STM32 specifics: clock tree and flash wait states against the chip's limits, pin configuration against the wiring table below, FSMC mode and bus timing, the socket's power-up sequence, USB enumeration through the real controller driver, reads and writes, reset recovery, card removal. |
+| `cargo test` — 60 tests on the build machine | All protocol logic, driven end to end: a packet-level USB host talks through `usb-device` and the mass storage class to a register-level model of an ATA PC Card. |
+| `tools/emulate/run.py` — the firmware image on an emulated Cortex-M3 | Start-up and the STM32 specifics: clock tree and flash wait states against the chip's limits, pin configuration against the wiring table below, FSMC mode and bus timing, the socket's power-up sequence, USB enumeration through the real controller driver, reads and writes, reset recovery with data toggles modelled, bus resets at every point of the main loop, card removal. |
 
-Both were checked for sensitivity by deliberately breaking the code (55
-mutations in total, all caught).
+Both were checked for sensitivity by deliberately breaking the code (70
+mutations in total, all caught), and the code was reviewed once independently
+of its author.
 
 The emulated chip is a model written from the reference manual, not silicon.
 It catches logic and configuration mistakes; it says nothing about signal
@@ -33,13 +34,16 @@ real card.
   card for I/O-mapped ATA (the mode PC hosts have always used): the contiguous
   16-register configuration if the card has one, else the 1F0h/3F6h one.
 - Drives the ATA task file in PIO mode: LBA28, with CHS addressing for drives
-  that predate LBA.
+  that predate LBA. A drive left with data on offer by a failed command is
+  given a soft reset.
 - Presents one logical unit with 512-byte blocks. Commands: TEST UNIT READY,
   REQUEST SENSE, INQUIRY, MODE SENSE (6) and (10), READ CAPACITY (10), READ
   FORMAT CAPACITIES, READ (10), WRITE (10), VERIFY (10), SYNCHRONIZE CACHE
   (10), START STOP UNIT (stop, eject, load), PREVENT ALLOW MEDIUM REMOVAL.
 - Reports a write-protect switch (from the card's Pin Replacement Register),
   medium changes (unit attention), and the failing block of medium errors.
+- Turns the drive's write cache off, so a finished write is on the medium.
+  Where the drive will not turn it off, every write is followed by a flush.
 - Ejecting from the host flushes the card's cache, spins a disk down and
   powers the socket off, so the card can be pulled safely.
 - A card that stops answering is power-cycled and started afresh.
@@ -47,13 +51,22 @@ real card.
 
 ### Bulk-Only Transport behaviour
 
-All thirteen host/device data-length cases of the specification are handled.
-Where the specification lets a device choose, this one does not stall: a
-data-in phase that comes up short is ended with a short or zero-length packet,
-and data-out the device has no use for is read and dropped. Both bulk pipes
-are stalled only on an invalid CBW, and then stay stalled — across Clear
-Feature — until the host performs reset recovery, as the specification
-requires.
+All thirteen host/device data-length cases of the specification are handled,
+with as few stalls as possible:
+
+- Data-out the device has no use for is read and dropped, which the
+  specification allows as an alternative to stalling the pipe.
+- A data-in phase that comes up short is ended with a short or zero-length
+  packet. **This deviates from the letter of the specification**, which wants
+  the bulk-in pipe stalled as well (or the data padded to full length). Hosts
+  accept it — Linux's own mass storage gadget does the same when told not to
+  stall — but a compliance tester may object.
+- Both bulk pipes are stalled on an invalid CBW, and stay stalled — across
+  Clear Feature — until the host performs reset recovery, as required.
+
+The reason for avoiding stalls is the controller driver, which does not
+restart an endpoint's data toggle when a halt is cleared. `firmware/src/otg.rs`
+adds that, but it is code that has only met a model of the controller.
 
 ### Not supported
 
@@ -93,7 +106,7 @@ signals are constants in `board.rs` and can be moved.
 | READY / IREQ# (16) | PF10 | GPIO input; 10 kΩ pull-up to card Vcc |
 | RESET (58) | PG4 | GPIO; floats while the card is unpowered |
 | CD1# (36), CD2# (67) | PG2, PG3 | GPIO inputs with the MCU's pull-ups; connect directly |
-| Vcc (17, 51), Vpp1/2 (18, 52) | — | 5 V through a load switch, enabled by PG5 (high = on) |
+| Vcc (17, 51), Vpp1/2 (18, 52) | — | 5 V through a load switch, enabled by PG5 (high = on; pull it down so the switch is off while the MCU is in reset) |
 | GND (1, 34, 35, 68) | GND | |
 | WP/IOIS16# (33), INPACK# (60), BVD1/2 (63, 62), VS1#/VS2# (43, 57) | — | not used; leave open |
 
@@ -131,7 +144,8 @@ your socket's datasheet before laying out a board.
   input high with the internal pull-up and watches the real card-detect pins
   as GPIO instead.
 - **Power.** The descriptor asks the host for 500 mA, and the socket is not
-  powered until the host has configured the device.
+  powered until the host has configured the device. Once it has been, the card
+  stays powered across later bus resets.
 - **Development boards** usually have other things on some of these pins (on
   Nucleo-144 boards, for instance, the debugger's serial port and the Ethernet
   PHY). Check the board's manual and free the pins first.
@@ -183,9 +197,26 @@ tools/emulate/     runs the firmware image against models of the chip, a card an
 ```
 
 `otg.rs` works around two things `synopsys-usb-otg` 0.5 does not do and
-Bulk-Only Transport needs: it resets an endpoint's data toggle after Clear
-Feature(ENDPOINT_HALT), and it withdraws a packet still queued for the host
-when a Bulk-Only Mass Storage Reset arrives.
+Bulk-Only Transport needs: it restarts data toggles at DATA0 after Clear
+Feature(ENDPOINT_HALT), Set Configuration and Set Interface, and it withdraws
+a packet still queued for the host when the host abandons a command (Bulk-Only
+Mass Storage Reset, or a bus reset followed by Set Configuration).
+
+## Bringing it up
+
+In the order things can go wrong on a first board:
+
+1. With no card, PG5 low and nothing driven into the socket; the device
+   enumerates and reports "medium not present".
+2. On insertion: Vcc after about 0.1 s. Another 0.3 s later the bus pins come
+   alive and RESET is driven high for 10 ms, then low. 40 ms after that,
+   attribute-memory reads at even addresses from 0 (the CIS).
+3. Bus cycles to odd I/O addresses (the status register is at offset 7) must
+   be 8-bit cycles: CE1# low, CE2# high, data on D0 – D7. If the FSMC does not
+   behave that way on your part, nothing after the CIS will work.
+4. A write of 41h to attribute address 200h (the configuration register, on
+   most cards), then status polling until BSY clears, then IDENTIFY DEVICE.
+5. The LED comes on. From here the host's own tools take over.
 
 ## Before shipping anything
 

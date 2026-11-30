@@ -101,6 +101,13 @@ pub struct SimCard {
     pub busy_polls: u32,
     /// Once set, the drive never leaves BSY.
     pub hang: bool,
+    /// The drive refuses to turn its write cache off.
+    pub write_cache_locked: bool,
+    /// Like drives from the early days of ATA, keeps DRQ set (the flawed
+    /// sector on offer) when a read fails.
+    pub drq_after_error: bool,
+    /// Device soft resets (SRST) performed.
+    pub soft_resets: u32,
     /// Every command opcode the drive has been given.
     pub commands: Vec<u8>,
     /// Feature codes received through SET FEATURES.
@@ -120,6 +127,10 @@ pub struct SimCard {
     busy_until_ms: u32,
     ready_at_ms: u32,
     transfer: Transfer,
+    /// What the status registers still show during the bus cycle right after
+    /// a command or a block of data: the device has 400 ns to raise BSY.
+    stale_status: Option<u8>,
+    in_soft_reset: bool,
 }
 
 impl SimCard {
@@ -143,6 +154,9 @@ impl SimCard {
             spinup_ms: 0,
             busy_polls: 2,
             hang: false,
+            write_cache_locked: false,
+            drq_after_error: false,
+            soft_resets: 0,
             commands: Vec::new(),
             features_set: Vec::new(),
             cor: 0,
@@ -159,6 +173,8 @@ impl SimCard {
             busy_until_ms: 0,
             ready_at_ms: 0,
             transfer: Transfer::Idle,
+            stale_status: None,
+            in_soft_reset: false,
         }
     }
 
@@ -211,10 +227,12 @@ impl SimCard {
         self.status = DRDY | DSC;
         self.busy = 0;
         self.transfer = Transfer::Idle;
+        self.stale_status = None;
+        self.in_soft_reset = false;
     }
 
     fn is_busy(&self, now_ms: u32) -> bool {
-        self.hang || self.busy > 0 || now_ms < self.busy_until_ms
+        self.hang || self.in_soft_reset || self.busy > 0 || now_ms < self.busy_until_ms
     }
 
     fn attr_read(&mut self, addr: u16) -> u8 {
@@ -254,6 +272,7 @@ impl SimCard {
         let Some(reg) = self.decode(addr) else {
             return 0xFF;
         };
+        let stale_status = self.stale_status.take();
         match reg {
             0 => panic!("8-bit read of the data register"),
             1 => self.error,
@@ -263,7 +282,9 @@ impl SimCard {
             5 => self.lba2,
             6 => self.device,
             7 | 8 => {
-                if self.hang || now_ms < self.busy_until_ms {
+                if let Some(status) = stale_status {
+                    status
+                } else if self.hang || self.in_soft_reset || now_ms < self.busy_until_ms {
                     BSY
                 } else if self.busy > 0 {
                     // Only the status register proper counts the busy time down.
@@ -281,8 +302,21 @@ impl SimCard {
         let Some(reg) = self.decode(addr) else {
             return;
         };
+        self.stale_status = None;
         if reg == 8 {
+            let was_in_reset = self.in_soft_reset;
             self.control = value;
+            self.in_soft_reset = value & 0x04 != 0;
+            if was_in_reset && !self.in_soft_reset {
+                // SRST released: the device starts over, the card's
+                // configuration (COR) stays.
+                self.soft_resets += 1;
+                self.error = 0x01;
+                self.status = DRDY | DSC;
+                self.busy = 0;
+                self.busy_until_ms = now_ms + 2;
+                self.transfer = Transfer::Idle;
+            }
             return;
         }
         assert!(
@@ -304,6 +338,7 @@ impl SimCard {
 
     fn execute(&mut self, command: u8) {
         self.commands.push(command);
+        self.stale_status = Some(self.status);
         self.error = 0;
         self.busy = self.busy_polls;
         let count = if self.count == 0 {
@@ -329,6 +364,7 @@ impl SimCard {
                 },
                 Err(error) => self.fail(error),
             },
+            0xEF if self.features == 0x82 && self.write_cache_locked => self.fail(ERR_ABRT),
             0xEF => {
                 self.features_set.push(self.features);
                 self.status = DRDY | DSC;
@@ -377,6 +413,9 @@ impl SimCard {
     fn read_next(&mut self, lba: u32, left: u32) {
         if self.bad_sectors.contains(&lba) {
             self.fail(ERR_UNC_WP);
+            if self.drq_after_error {
+                self.status |= DRQ;
+            }
         } else {
             self.transfer = Transfer::Read { lba, left };
             self.status = DRDY | DSC | DRQ;
@@ -393,6 +432,7 @@ impl SimCard {
 
     fn data_in(&mut self, buf: &mut [u8], now_ms: u32) {
         self.check_data_phase(buf.len(), now_ms);
+        self.stale_status = Some(self.status);
         self.busy = self.busy_polls;
         match self.transfer {
             Transfer::Identify => {
@@ -415,6 +455,7 @@ impl SimCard {
 
     fn data_out(&mut self, buf: &[u8], now_ms: u32) {
         self.check_data_phase(buf.len(), now_ms);
+        self.stale_status = Some(self.status);
         self.busy = self.busy_polls;
         let Transfer::Write { lba, left } = self.transfer else {
             panic!("data written during {:?}", self.transfer);
@@ -504,6 +545,8 @@ pub struct SimSocket {
     pub driven: bool,
     /// Socket signal changes with their timestamps in milliseconds.
     pub signals: Vec<(u32, Signal)>,
+    /// What the data bus reads as when no card drives it.
+    pub floating: u8,
     micros: u64,
     /// When set, the card vanishes from the socket at this time.
     pull_at_micros: Option<u64>,
@@ -517,6 +560,7 @@ impl SimSocket {
             reset: false,
             driven: false,
             signals: Vec::new(),
+            floating: 0xFF,
             micros: 0,
             pull_at_micros: None,
         }
@@ -618,8 +662,9 @@ impl Socket for SimSocket {
     }
 
     fn attr_read(&mut self, addr: u16) -> u8 {
+        let floating = self.floating;
         let (card, _) = self.bus();
-        card.map_or(0xFF, |card| card.attr_read(addr))
+        card.map_or(floating, |card| card.attr_read(addr))
     }
 
     fn attr_write(&mut self, addr: u16, value: u8) {
@@ -633,8 +678,9 @@ impl Socket for SimSocket {
     }
 
     fn io_read(&mut self, addr: u16) -> u8 {
+        let floating = self.floating;
         let (card, now) = self.bus();
-        card.map_or(0xFF, |card| card.io_read(addr, now))
+        card.map_or(floating, |card| card.io_read(addr, now))
     }
 
     fn io_write(&mut self, addr: u16, value: u8) {
@@ -645,6 +691,7 @@ impl Socket for SimSocket {
     }
 
     fn io_read_data(&mut self, addr: u16, buf: &mut [u8]) {
+        let floating = self.floating;
         let (card, now) = self.bus();
         match card {
             Some(card) => {
@@ -655,7 +702,7 @@ impl Socket for SimSocket {
                 );
                 card.data_in(buf, now);
             }
-            None => buf.fill(0xFF),
+            None => buf.fill(floating),
         }
     }
 

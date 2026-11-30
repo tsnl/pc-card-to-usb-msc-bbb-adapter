@@ -13,6 +13,10 @@ jobs:
       # Installs the toolchain and target named in rust-toolchain.toml.
       - run: rustup show
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Format
         run: cargo fmt --all --check
 
