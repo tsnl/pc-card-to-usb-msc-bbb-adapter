@@ -1,0 +1,1 @@
+# pc-card-to-usb-msc-bbb-adapter
