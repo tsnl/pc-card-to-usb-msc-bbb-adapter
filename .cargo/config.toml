@@ -1,6 +1,7 @@
 [alias]
 firmware = "build --release -p pccard-usb-firmware --target thumbv7m-none-eabi"
 firmware-clippy = "clippy --release -p pccard-usb-firmware --target thumbv7m-none-eabi -- -D warnings"
+flash = "run --release -p pccard-usb-firmware --target thumbv7m-none-eabi"
 
 [target.thumbv7m-none-eabi]
 runner = "probe-rs run --chip STM32F207ZG"

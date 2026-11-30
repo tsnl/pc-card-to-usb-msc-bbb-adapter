@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Installs the toolchain and target named in rust-toolchain.toml.
+      - run: rustup show
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Core - lint and test
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Firmware - lint and build
+        run: |
+          cargo firmware-clippy
+          cargo firmware
+
+      - name: Firmware - run on the emulated chip
+        run: |
+          pip install -r tools/emulate/requirements.txt
+          python tools/emulate/run.py target/thumbv7m-none-eabi/release/pccard-usb-firmware

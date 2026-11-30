@@ -153,7 +153,8 @@ impl Port {
     fn regs(self) -> &'static pac::gpioi::RegisterBlock {
         // SAFETY: points at a GPIO register block, which is always mapped.
         // Read-modify-write sequences on it are not atomic, which is sound
-        // here because GPIO is only ever touched from the main loop.
+        // here because GPIO is only touched from the main loop and from the
+        // fault handlers, which never return to it.
         unsafe { &*self.0 }
     }
 
