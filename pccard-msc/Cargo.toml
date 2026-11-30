@@ -1,0 +1,9 @@
+[package]
+name = "pccard-msc"
+version = "0.1.0"
+description = "PC Card ATA host and USB Mass Storage (Bulk-Only Transport) device logic, independent of any MCU"
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+usb-device.workspace = true

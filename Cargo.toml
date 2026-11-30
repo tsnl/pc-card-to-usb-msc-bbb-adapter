@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["pccard-msc"]
+
+[workspace.package]
+edition = "2021"
+repository = "https://github.com/tsnl/pc-card-to-usb-msc-bbb-adapter"
+
+[workspace.dependencies]
+usb-device = "0.3.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = true
